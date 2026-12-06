@@ -19,6 +19,8 @@ import inventoryRoutes from "./routes/inventory";
 import staffRoutes from "./routes/staff";
 import publicRoutes from "./routes/public";
 import { inventoryApp } from "./modules/inventory";
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const stockroom = require("./modules/stockroom");
 import patientsRoutes from "./routes/patients";
 import vitalsRoutes from "./routes/vitals";
 import queueRoutes from "./routes/queue";
@@ -31,6 +33,9 @@ import doctorsRoutes from "./routes/doctors";
 import pharmacyRoutes from "./routes/pharmacy";
 
 const app = express();
+
+// Stockroom (mobile app API) first: inventoryApp at /api answers 401/404 for every path under it.
+app.use("/api/stockroom", stockroom.router);
 
 // Before the clinic CORS: its preflight handler would answer for inventory's origins.
 app.use("/api", inventoryApp);

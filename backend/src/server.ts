@@ -77,6 +77,11 @@ async function start() {
 
   await startInventory();
 
+  // Never blocks or fails the clinic server: on error the stockroom just answers 503.
+  require("./modules/stockroom").init()
+    .then(() => console.log("[Stockroom] Ready at /api/stockroom"))
+    .catch((err: any) => console.error("[Stockroom] Init failed:", err.message));
+
   console.log(`[Storage] Driver: ${storage.name}`);
 
   app.listen(env.port, () => {
