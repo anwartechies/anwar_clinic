@@ -1,4 +1,4 @@
-﻿// Config for the inventory module.
+// Config for the inventory module.
 // The module's own .env file is read privately (never written into process.env), so when this
 // module is mounted inside another server it cannot change that server's environment.
 // Values in process.env take precedence only when prefixed with STOCKROOM_ (e.g. STOCKROOM_DB_HOST), so a
