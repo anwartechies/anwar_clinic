@@ -15,7 +15,6 @@ const env = require('../config/env');
   }
   await sequelize.query(`CREATE SCHEMA IF NOT EXISTS "${env.db.schema.replace(/"/g, '')}"`);
   await sequelize.sync({ force: true });
-  await migrate();
   const pin = await bcrypt.hash('1234', 10);
   const [admin, mgr, ravi, pooja, amit] = await User.bulkCreate([
     { name: 'Dr. Admin', mobile: '9000000001', role: 'super_admin', pinHash: pin },
@@ -78,7 +77,8 @@ const env = require('../config/env');
   await tok(3, pts[2]);
   await tok(4, pts[3], { priority: 'vip', note: 'Sent by MLA office' });
   const plan = await TreatmentPlan.create({
-    type: 'non_surgical', status: 'submitted', submittedAt: new Date(), PatientId: pts[1].id, QueueTokenId: t1.id, DoctorId: doc.id,
+    type: 'non_surgical', pricing: 'package', packageAmount: 19000, dueDate: todayStr(), remindOn: todayStr(),
+    status: 'submitted', submittedAt: new Date(), PatientId: pts[1].id, QueueTokenId: t1.id, DoctorId: doc.id,
     details: { grade: 'Norwood III vertex', diagnosis: 'Androgenetic alopecia', followUps: ['1 month', '3 months'] },
   });
   const prp = await PlanItem.create({ TreatmentPlanId: plan.id, kind: 'procedure', name: 'PRP', sessions: 6, gapDays: 30, price: 18000, sort: 0, AssigneeId: ravi.id, status: 'assigned', done: 1 });
@@ -86,6 +86,9 @@ const env = require('../config/env');
   await PlanItem.create({ TreatmentPlanId: plan.id, kind: 'medicine', name: 'Minoxidil 5% solution', MedicineId: byName['Minoxidil 5% solution'].id, qty: 1, dose: '1 ml on scalp', frequency: 'Twice daily', duration: '6 months', price: 650, sort: 1 });
   await PlanItem.create({ TreatmentPlanId: plan.id, kind: 'medicine', name: 'Finasteride 1 mg', MedicineId: byName['Finasteride 1 mg'].id, qty: 3, dose: '1 tablet', frequency: 'Once daily', duration: '3 months', price: 360, sort: 2 });
   await Payment.create({ TreatmentPlanId: plan.id, PatientId: pts[1].id, UserId: mgr.id, amount: 5000, mode: 'upi' });
+
+  // Last: gives the demo patients their permanent IDs and installs the database guards.
+  await migrate();
 
   console.log('Seeded. Log in with PIN 1234:');
   console.log('  Super Admin 9000000001 · Manager 9000000002 · Employees 9000000003/4/5 · Doctor 9000000006 · Reception 9000000007');

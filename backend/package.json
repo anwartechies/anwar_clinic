@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "ts-node-dev --respawn --transpile-only src/server.ts",
     "build": "rm -rf dist && tsc",
+    "test:stockroom": "node --test --test-concurrency=1 test/stockroom-roles.test.js",
     "start": "node dist/server.js",
     "db:seed": "ts-node src/config/seed.ts",
     "db:seed:platform-admin": "ts-node src/config/seedPlatformAdmin.ts",

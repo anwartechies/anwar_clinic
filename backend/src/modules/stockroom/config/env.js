@@ -30,4 +30,7 @@ module.exports = {
   corsOrigin: get('CORS_ORIGIN', '*'),
   timezone: get('TZ_OFFSET', '+05:30'),
   allowSeed: get('ALLOW_SEED', '0') === '1',
+  // Patient IDs: NG-<BRANCH>-<YYMM>-<SEQ>-<CHECK>. Prefix is per clinic, branch per location.
+  idPrefix: String(get('PATIENT_ID_PREFIX', 'NG')).toUpperCase(),
+  branch: String(get('BRANCH_CODE', 'PAT01')).toUpperCase(),
 };
