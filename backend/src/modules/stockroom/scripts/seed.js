@@ -1,6 +1,10 @@
-﻿// Resets the database and loads demo data. Run: npm run seed
+// Resets the database and loads demo data. Run: npm run seed
 const bcrypt = require('bcryptjs');
-const { sequelize, User, Category, Medicine, Batch, Patient, Visit, PickItem, StockEntry } = require('../models');
+const {
+  sequelize, User, Category, Medicine, Batch, Patient, Visit, PickItem, StockEntry,
+  QueueToken, TreatmentPlan, PlanItem, PlanItemLog, Payment,
+} = require('../models');
+const { migrate } = require('../services/migrate');
 const { todayStr, addDays } = require('../services/dates');
 const env = require('../config/env');
 
@@ -11,6 +15,7 @@ const env = require('../config/env');
   }
   await sequelize.query(`CREATE SCHEMA IF NOT EXISTS "${env.db.schema.replace(/"/g, '')}"`);
   await sequelize.sync({ force: true });
+  await migrate();
   const pin = await bcrypt.hash('1234', 10);
   const [admin, mgr, ravi, pooja, amit] = await User.bulkCreate([
     { name: 'Dr. Admin', mobile: '9000000001', role: 'super_admin', pinHash: pin },
@@ -18,6 +23,10 @@ const env = require('../config/env');
     { name: 'Ravi K.', mobile: '9000000003', role: 'employee', pinHash: pin },
     { name: 'Pooja M.', mobile: '9000000004', role: 'employee', pinHash: pin },
     { name: 'Amit S.', mobile: '9000000005', role: 'employee', pinHash: pin },
+  ]);
+  const [doc] = await User.bulkCreate([
+    { name: 'Dr. Mehta', mobile: '9000000006', role: 'doctor', pinHash: pin },
+    { name: 'Neha (Reception)', mobile: '9000000007', role: 'receptionist', pinHash: pin },
   ]);
   const cats = {};
   for (const n of ['Injections', 'Tablets', 'Topicals', 'Surgical']) cats[n] = await Category.create({ name: n });
@@ -43,9 +52,10 @@ const env = require('../config/env');
     }
   }
   const pts = await Patient.bulkCreate([
-    { code: 'PT-0987', name: 'Sunil P.', phone: '9811111111' },
-    { code: 'PT-1042', name: 'Rahul S.', phone: '9822222222' },
-    { code: 'PT-1050', name: 'Meena R.', phone: '9833333333' },
+    { code: 'PT-0987', name: 'Sunil P.', phone: '9811111111', age: 41, gender: 'male', address: 'Boring Road, Patna', concern: 'Receding hairline for 3 years' },
+    { code: 'PT-1042', name: 'Rahul S.', phone: '9822222222', age: 29, gender: 'male', address: 'Kankarbagh, Patna', conditions: 'None', concern: 'Thinning on crown' },
+    { code: 'PT-1050', name: 'Meena R.', phone: '9833333333', age: 35, gender: 'female', address: 'Rajendra Nagar, Patna', conditions: 'Thyroid (on medication)', concern: 'Diffuse hair fall after pregnancy' },
+    { code: 'PT-1051', name: 'Vikram Singh', phone: '9844444444', age: 52, gender: 'male', address: 'Bailey Road, Patna', conditions: 'Diabetes', concern: 'Baldness on top', referredBy: 'MLA office' },
   ]);
 
   async function pick(user, patient, medName, qty) {
@@ -61,7 +71,23 @@ const env = require('../config/env');
   await pick(pooja, pts[2], 'Pantoprazole 40 mg', 2);
   await pick(amit, pts[1], 'Ceftriaxone 1g inj', 2);
 
+  // Today's OPD: one plan already submitted and part-paid, three patients waiting (one VIP).
+  const tok = (n, p, extra = {}) => QueueToken.create({ date: t, tokenNo: n, PatientId: p.id, CreatedById: mgr.id, ...extra });
+  const t1 = await tok(1, pts[1], { status: 'done', calledAt: new Date(), doneAt: new Date() });
+  await tok(2, pts[0]);
+  await tok(3, pts[2]);
+  await tok(4, pts[3], { priority: 'vip', note: 'Sent by MLA office' });
+  const plan = await TreatmentPlan.create({
+    type: 'non_surgical', status: 'submitted', submittedAt: new Date(), PatientId: pts[1].id, QueueTokenId: t1.id, DoctorId: doc.id,
+    details: { grade: 'Norwood III vertex', diagnosis: 'Androgenetic alopecia', followUps: ['1 month', '3 months'] },
+  });
+  const prp = await PlanItem.create({ TreatmentPlanId: plan.id, kind: 'procedure', name: 'PRP', sessions: 6, gapDays: 30, price: 18000, sort: 0, AssigneeId: ravi.id, status: 'assigned', done: 1 });
+  await PlanItemLog.create({ PlanItemId: prp.id, UserId: ravi.id, qty: 1 });
+  await PlanItem.create({ TreatmentPlanId: plan.id, kind: 'medicine', name: 'Minoxidil 5% solution', MedicineId: byName['Minoxidil 5% solution'].id, qty: 1, dose: '1 ml on scalp', frequency: 'Twice daily', duration: '6 months', price: 650, sort: 1 });
+  await PlanItem.create({ TreatmentPlanId: plan.id, kind: 'medicine', name: 'Finasteride 1 mg', MedicineId: byName['Finasteride 1 mg'].id, qty: 3, dose: '1 tablet', frequency: 'Once daily', duration: '3 months', price: 360, sort: 2 });
+  await Payment.create({ TreatmentPlanId: plan.id, PatientId: pts[1].id, UserId: mgr.id, amount: 5000, mode: 'upi' });
+
   console.log('Seeded. Log in with PIN 1234:');
-  console.log('  Super Admin 9000000001 Â· Manager 9000000002 Â· Employees 9000000003/4/5');
+  console.log('  Super Admin 9000000001 · Manager 9000000002 · Employees 9000000003/4/5 · Doctor 9000000006 · Reception 9000000007');
   await sequelize.close();
 })().catch((e) => { console.error(e); process.exit(1); });

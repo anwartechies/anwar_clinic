@@ -1,4 +1,4 @@
-﻿// Inventory API as a self-contained Express router.
+// Inventory API as a self-contained Express router.
 // Everything (CORS, helmet, body parsing, auth, 404, error handling) is scoped to this router,
 // so mounting it inside another app does not change that app's middleware or behaviour.
 //
@@ -11,8 +11,12 @@ const helmet = require('helmet');
 const env = require('./config/env');
 const bcrypt = require('bcryptjs');
 const { sequelize, User } = require('./models');
-const { auth } = require('./middleware/auth');
-const { errorHandler } = require('./middleware/errors');
+const { auth, allow } = require('./middleware/auth');
+const { errorHandler, wrap } = require('./middleware/errors');
+const { migrate } = require('./services/migrate');
+const dashboard = require('./services/dashboard');
+
+const DASHBOARD = ['super_admin', 'doctor', 'receptionist', 'manager'];
 
 let ready = false;
 
@@ -28,6 +32,9 @@ function createRouter() {
   r.use('/auth', require('./routes/auth').router);
   r.use('/users', auth, require('./routes/users'));
   r.use('/reports', auth, require('./routes/reports'));
+  r.get('/dashboard', auth, allow(...DASHBOARD), wrap(async (req, res) => res.json(await dashboard.summary(req.query.range))));
+  r.get('/dashboard/dues', auth, allow(...DASHBOARD), wrap(async (req, res) => res.json(await dashboard.dues())));
+  r.use('/', auth, require('./routes/clinic').router);
   r.use('/', auth, require('./routes/catalog'));
   r.use('/', auth, require('./routes/picks'));
   r.use((req, res) => res.status(404).json({ error: 'Not found' }));
@@ -43,6 +50,7 @@ async function init() {
   await sequelize.authenticate();
   await sequelize.query(`CREATE SCHEMA IF NOT EXISTS "${env.db.schema.replace(/"/g, '')}"`);
   await sequelize.sync({ alter: env.dbAlter });
+  await migrate();
   // First Super Admin, only when the stockroom has no users yet. Remove the PIN env var afterwards.
   const mobile = (process.env.STOCKROOM_ADMIN_MOBILE || '').trim();
   const pin = process.env.STOCKROOM_ADMIN_PIN;
