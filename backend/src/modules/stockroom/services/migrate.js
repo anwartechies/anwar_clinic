@@ -3,7 +3,10 @@
 // missing columns (all new columns are nullable or have defaults) and new enum values.
 // Nothing is ever altered, renamed or dropped.
 const env = require('../config/env');
-const { sequelize, ROLES } = require('../models');
+const { Op } = require('sequelize');
+const { sequelize, ROLES, Patient, TreatmentPlan, PlanItem } = require('../models');
+const { installGuards, asRole } = require('./guard');
+const patientId = require('./patientId');
 
 const q = (s) => `"${String(s).replace(/"/g, '')}"`;
 
@@ -34,6 +37,30 @@ async function migrate() {
       console.log(`[Stockroom] Added column ${model.name}.${col}`);
     }
   }
+  // One patient ID per patient, unique across the clinic (enforced by the database).
+  await sequelize.query(`CREATE UNIQUE INDEX IF NOT EXISTS "Patients_uid_unique" ON ${q(schema)}."Patients" (uid)`);
+
+  await asRole('system', async (t) => {
+    // Existing patients get an ID from the month they were first registered, oldest first.
+    const missing = await Patient.findAll({ where: { uid: null }, order: [['createdAt', 'ASC'], ['id', 'ASC']], transaction: t });
+    for (const p of missing) {
+      const ist = new Date(new Date(p.createdAt).getTime() + 330 * 60000).toISOString().slice(0, 10);
+      await p.update({ uid: await patientId.next(t, ist) }, { transaction: t, hooks: false });
+    }
+    if (missing.length) console.log(`[Stockroom] Gave patient IDs to ${missing.length} existing patients`);
+
+    // Plans from before packages existed: hair transplant becomes a package at its current total.
+    const old = await TreatmentPlan.findAll({
+      where: { type: 'surgical', packageAmount: null, status: { [Op.ne]: 'cancelled' } },
+      include: [{ model: PlanItem, as: 'items', attributes: ['price'] }], transaction: t,
+    });
+    for (const p of old) {
+      const total = p.items.reduce((s, i) => s + Number(i.price || 0), 0) - Number(p.discount || 0);
+      await p.update({ pricing: 'package', packageAmount: Math.max(0, total), discount: 0 }, { transaction: t });
+    }
+  });
+
+  await installGuards();
 }
 
 module.exports = { migrate };

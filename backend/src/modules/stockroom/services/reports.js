@@ -40,7 +40,7 @@ async function eod(date) {
       const val = it.qty * Number(it.unitPrice || 0);
       itemsIssued += it.qty; soldValue += val;
       e.items += it.qty; e.value += val;
-      e.lines.push({ medicine: it.Medicine.name, batchNo: it.Batch?.batchNo, patient: v.Patient?.code, patientName: v.Patient?.name, qty: it.qty, time: time(v.createdAt) });
+      e.lines.push({ medicine: it.Medicine.name, batchNo: it.Batch?.batchNo, patient: v.Patient?.uid || v.Patient?.code, patientName: v.Patient?.name, qty: it.qty, time: time(v.createdAt) });
       const m = med.get(it.MedicineId) || { medicineId: it.MedicineId, name: it.Medicine.name, issued: 0, value: 0, left: st.left[it.MedicineId] ?? 0, low: false };
       m.issued += it.qty; m.value += val;
       m.low = m.left <= it.Medicine.alertBelow;

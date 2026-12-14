@@ -4,6 +4,7 @@ const {
   Patient, QueueToken, TreatmentPlan, PlanItem, PlanItemLog, Payment, Visit, PickItem, Medicine,
 } = require('../models');
 const { dayRange, todayStr, addDays } = require('./dates');
+const money = require('./money');
 
 const num = (v) => Math.round(Number(v || 0) * 100) / 100;
 
@@ -19,22 +20,16 @@ function period(range) {
   return { range: ['week', 'month'].includes(range) ? range : 'today', from, to: today, start: dayRange(from).start, end: dayRange(today).end };
 }
 
-function planMoney(plan) {
-  const subtotal = plan.items.reduce((s, i) => s + Number(i.price || 0), 0);
-  const payable = Math.max(0, subtotal - Number(plan.discount || 0));
-  const paid = plan.payments.reduce((s, p) => s + Number(p.amount), 0);
-  return { payable: num(payable), paid: num(paid), due: num(Math.max(0, payable - paid - Number(plan.waived || 0))) };
-}
-
+// Only packages carry a due (non-package patients pay in full per visit).
 async function outstanding() {
   const plans = await TreatmentPlan.findAll({
-    where: { status: { [Op.in]: ['submitted', 'completed'] } },
-    include: [{ model: PlanItem, as: 'items', attributes: ['price'] }, { model: Payment, as: 'payments', attributes: ['amount'] }, { model: Patient, attributes: ['id', 'code', 'name', 'phone'] }],
+    where: { status: { [Op.in]: ['submitted', 'completed'] }, pricing: 'package' },
+    include: [{ model: PlanItem, as: 'items', attributes: ['price'] }, { model: Payment, as: 'payments', attributes: ['amount'] }, { model: Patient, attributes: ['id', 'uid', 'code', 'name', 'phone', 'age'] }],
   });
-  return plans.map((p) => ({ plan: p, ...planMoney(p) })).filter((r) => r.due > 0);
+  return plans.map((p) => ({ plan: p, ...money.totals(p) })).filter((r) => r.due > 0);
 }
 
-async function summary(rangeName) {
+async function summary(rangeName, user = { role: 'super_admin' }) {
   const p = period(rangeName);
   const inRange = { [Op.gte]: p.start, [Op.lt]: p.end };
   const today = todayStr();
@@ -85,7 +80,8 @@ async function summary(rangeName) {
     }
   }
 
-  const billed = plans.reduce((s, pl) => s + planMoney(pl).payable, 0);
+  // Hair-transplant package amounts stay out of "billed" for anyone who may not see them.
+  const billed = plans.filter((pl) => money.canSeeAmounts(user, pl)).reduce((s, pl) => s + money.totals(pl).payable, 0);
   const active = tokens.filter((t) => t.status !== 'cancelled');
   return {
     range: p.range, from: p.from, to: p.to,
@@ -119,12 +115,13 @@ async function summary(rangeName) {
   };
 }
 
-async function dues() {
+async function dues(user = { role: 'super_admin' }) {
   const rows = await outstanding();
   return rows
-    .map(({ plan, payable, paid, due }) => ({
+    .map(({ plan, payable, paid, waived, due, dueDate, remindOn }) => ({
       planId: plan.id, type: plan.type, status: plan.status, submittedAt: plan.submittedAt,
-      patient: plan.Patient, payable, paid, waived: num(plan.waived), due,
+      patient: plan.Patient, due, dueDate, remindOn,
+      ...(money.canSeeAmounts(user, plan) ? { payable, paid, waived } : { amountsHidden: true }),
     }))
     .sort((a, b) => b.due - a.due);
 }
