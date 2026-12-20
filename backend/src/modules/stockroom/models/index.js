@@ -80,6 +80,7 @@ const TreatmentPlan = sequelize.define('TreatmentPlan', {
   packageAmount: { type: DataTypes.DECIMAL(10, 2) },
   dueDate: { type: DataTypes.DATEONLY },      // doctor's due reminder date
   remindOn: { type: DataTypes.DATEONLY },     // next call date; starts at dueDate, reception may push it later
+  followUpOn: { type: DataTypes.DATEONLY },   // next follow-up visit (also an open FollowUp row)
   submittedAt: { type: DataTypes.DATE },
 });
 
@@ -99,6 +100,8 @@ const PlanItem = sequelize.define('PlanItem', {
   status: { type: DataTypes.STRING(15), allowNull: false, defaultValue: 'pending' }, // pending | assigned | done
   note: { type: DataTypes.STRING },
   sort: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+  source: { type: DataTypes.STRING(10), allowNull: false, defaultValue: 'clinic' }, // clinic | outside (patient buys it outside)
+  altFor: { type: DataTypes.STRING },     // given instead of this prescribed medicine (doctor approved)
 });
 
 // Every session done / medicine handed over: drives "PRP done today" etc. on the dashboard.
@@ -112,6 +115,24 @@ const CallNote = sequelize.define('CallNote', {
   note: { type: DataTypes.TEXT, allowNull: false },
   nextCallOn: { type: DataTypes.DATEONLY },
 });
+
+// Follow-up visits. Reception's list shows them from a week before dueOn. Surgical follow-ups show
+// name, phone and date only (no money). Every call / WhatsApp / status change is a FollowUpLog.
+const FOLLOWUP_OUTCOMES = ['confirmed', 'not_picked', 'not_connecting', 'switched_off', 'call_later', 'wrong_number', 'not_interested', 'visited', 'whatsapp_sent', 'other'];
+const FollowUp = sequelize.define('FollowUp', {
+  dueOn: { type: DataTypes.DATEONLY, allowNull: false },
+  reason: { type: DataTypes.STRING },
+  status: { type: DataTypes.STRING(12), allowNull: false, defaultValue: 'open' }, // open | confirmed | closed
+  outcome: { type: DataTypes.STRING(20) },          // last outcome
+  appointmentOn: { type: DataTypes.DATEONLY },      // confirmed visit date
+  lastContactAt: { type: DataTypes.DATE },
+}, { indexes: [{ fields: ['status', 'dueOn'] }] });
+const FollowUpLog = sequelize.define('FollowUpLog', {
+  outcome: { type: DataTypes.STRING(20), allowNull: false },
+  channel: { type: DataTypes.STRING(10), allowNull: false, defaultValue: 'call' }, // call | whatsapp | visit
+  note: { type: DataTypes.TEXT },
+  appointmentOn: { type: DataTypes.DATEONLY },
+}, { updatedAt: false });
 
 // Who did what to sensitive records (patient merges, due changes).
 const AuditLog = sequelize.define('AuditLog', {
@@ -177,9 +198,14 @@ Payment.belongsTo(Patient); Payment.belongsTo(User);
 Patient.hasMany(CallNote); CallNote.belongsTo(Patient);
 CallNote.belongsTo(TreatmentPlan); CallNote.belongsTo(User);
 AuditLog.belongsTo(User);
+Patient.hasMany(FollowUp); FollowUp.belongsTo(Patient);
+TreatmentPlan.hasMany(FollowUp); FollowUp.belongsTo(TreatmentPlan);
+FollowUp.belongsTo(User, { as: 'createdBy', foreignKey: 'CreatedById' });
+FollowUp.hasMany(FollowUpLog, { as: 'logs' }); FollowUpLog.belongsTo(FollowUp);
+FollowUpLog.belongsTo(User); FollowUpLog.belongsTo(Patient);
 
 module.exports = {
-  sequelize, ROLES, QUEUE_STATUS, PAY_MODES,
+  sequelize, ROLES, QUEUE_STATUS, PAY_MODES, FOLLOWUP_OUTCOMES,
   User, Category, Medicine, Batch, Patient, Visit, PickItem, StockEntry,
-  QueueToken, TreatmentPlan, PlanItem, PlanItemLog, Payment, CallNote, AuditLog, IdSequence,
+  QueueToken, TreatmentPlan, PlanItem, PlanItemLog, Payment, CallNote, AuditLog, IdSequence, FollowUp, FollowUpLog,
 };
