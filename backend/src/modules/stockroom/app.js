@@ -16,7 +16,8 @@ const { errorHandler, wrap } = require('./middleware/errors');
 const { migrate } = require('./services/migrate');
 const dashboard = require('./services/dashboard');
 
-const DASHBOARD = ['super_admin', 'doctor', 'receptionist', 'manager'];
+const DASHBOARD = ['super_admin', 'doctor', 'receptionist'];
+const DOCTOR = ['super_admin', 'doctor'];
 
 let ready = false;
 
@@ -32,8 +33,8 @@ function createRouter() {
   r.use('/auth', require('./routes/auth').router);
   r.use('/users', auth, require('./routes/users'));
   r.use('/reports', auth, require('./routes/reports'));
-  r.get('/dashboard', auth, allow(...DASHBOARD), wrap(async (req, res) => res.json(await dashboard.summary(req.query.range, req.user))));
-  r.get('/dashboard/dues', auth, allow(...DASHBOARD), wrap(async (req, res) => res.json(await dashboard.dues(req.user))));
+  r.get('/dashboard', auth, allow(...DASHBOARD), wrap(async (req, res) => res.json(await dashboard.summary(req.query.range, req.user, req.query))));
+  r.get('/dashboard/dues', auth, allow(...DOCTOR), wrap(async (req, res) => res.json(await dashboard.dues(req.user))));
   r.use('/', auth, require('./routes/clinic').router);
   r.use('/', auth, require('./routes/catalog'));
   r.use('/', auth, require('./routes/picks'));

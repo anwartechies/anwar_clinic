@@ -1,33 +1,46 @@
-// Clinic flow: quick registration (+ auto queue) → OPD queue → doctor's prescription pad / treatment
-// plan → staff tasks & reception dispensing → payments → due reminders & call notes.
+// Clinic flow: quick registration (+ auto queue) → doctor calls to OPD and writes on the paper pad →
+//   non-surgical: reception enters the plan (medicines, PRP/GFC, tests, prices, follow-up date)
+//   surgical:     the doctor enters everything on one screen (plan, price, discount, payments, due)
+// → reception dispenses medicines and assigns sessions → payments → follow-ups (call / WhatsApp).
 //
 // Every write that touches a plan runs through guard.asRole(), so the database itself also enforces
-// "only a doctor sets amounts and dues" (see services/guard.js). Responses go through money.view(),
-// which hides hair-transplant amounts from everyone but doctors and the super admin.
+// "surgical plans and dues are doctor-only" (see services/guard.js). Responses go through money.view(),
+// which hides surgical plans from everyone but doctors and the super admin.
 const router = require('express').Router();
 const { Op } = require('sequelize');
 const {
   Patient, QueueToken, TreatmentPlan, PlanItem, PlanItemLog, Payment, Medicine, User, Visit, CallNote, AuditLog, PAY_MODES,
+  FollowUp, FollowUpLog, FOLLOWUP_OUTCOMES,
 } = require('../models');
 const { allow } = require('../middleware/auth');
 const { wrap, HttpError } = require('../middleware/errors');
-const { todayStr, dayRange } = require('../services/dates');
+const { todayStr, dayRange, addDays } = require('../services/dates');
 const { issue } = require('../services/stock');
 const templates = require('../services/templates');
 const money = require('../services/money');
 const patientId = require('../services/patientId');
 const { asRole } = require('../services/guard');
+const { sequelize } = require('../models');
+const sequelizeTx = (fn) => sequelize.transaction(fn);
 const { clean } = require('./auth');
 
 const DOCTOR = ['super_admin', 'doctor'];
-const FRONT_DESK = ['super_admin', 'doctor', 'receptionist', 'manager'];
-const ASSIGNERS = ['super_admin', 'manager', 'doctor'];
-const MERGERS = ['super_admin', 'doctor', 'manager'];
+// The manager handles stock only; the clinic desk is reception, the doctor and the super admin.
+const FRONT_DESK = ['super_admin', 'doctor', 'receptionist'];
+const ASSIGNERS = ['super_admin', 'doctor', 'receptionist'];
+const MERGERS = ['super_admin', 'doctor'];
 const isRole = (req, roles) => roles.includes(req.user.role);
 const { num } = money;
 const as = (req, fn) => asRole(req.user.role, fn);
 const audit = (t, req, action, entity, entityId, data) => AuditLog.create({ action, entity, entityId, data, UserId: req.user.id }, { transaction: t });
 const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
+const isDoctor = (req) => isRole(req, DOCTOR);
+// Who may write a plan: doctors any plan; reception only non-surgical pay-in-full plans.
+function assertCanEdit(req, plan) {
+  if (isDoctor(req)) return;
+  if (req.user.role === 'receptionist' && plan.type === 'non_surgical' && plan.pricing !== 'package') return;
+  throw new HttpError(403, plan.type === 'surgical' ? 'Surgical plans are entered by the doctor' : 'Not allowed for your role');
+}
 
 // ───────────────────────── Patients ─────────────────────────
 const PATIENT_FIELDS = ['name', 'phone', 'age', 'gender', 'address', 'conditions', 'concern', 'referredBy'];
@@ -128,14 +141,15 @@ router.post('/patients', wrap(async (req, res) => {
 router.get('/patients/:id', wrap(async (req, res) => {
   const p = await Patient.findByPk(req.params.id);
   if (!p) throw new HttpError(404, 'Patient not found');
-  const [tokens, plans, callNotes, dups] = await Promise.all([
+  const [tokens, plans, callNotes, dups, followUps] = await Promise.all([
     QueueToken.findAll({ where: { PatientId: p.id }, order: [['createdAt', 'DESC']], limit: 20 }),
     TreatmentPlan.findAll({ where: { PatientId: p.id }, include: planInclude, order: [['createdAt', 'DESC'], [{ model: PlanItem, as: 'items' }, 'sort', 'ASC']] }),
     isRole(req, FRONT_DESK) ? CallNote.findAll({ where: { PatientId: p.id }, include: [{ model: User, attributes: ['id', 'name', 'role'] }], order: [['createdAt', 'DESC']], limit: 50 }) : [],
     isRole(req, MERGERS) && !p.mergedIntoId ? duplicatesOf(p, p.id) : [],
+    isRole(req, FRONT_DESK) ? FollowUp.findAll({ where: { PatientId: p.id }, include: followUpInclude, order: [['dueOn', 'DESC'], [{ model: FollowUpLog, as: 'logs' }, 'createdAt', 'DESC']], limit: 20 }) : [],
   ]);
   res.json({
-    ...p.toJSON(), phoneLast4: last4(p.phone), tokens, callNotes,
+    ...p.toJSON(), phoneLast4: last4(p.phone), tokens, callNotes, followUps: followUps.map((x) => followUpJson(x)),
     plans: plans.map((pl) => money.view(pl, req.user)),
     possibleDuplicates: dups.map(brief),
   });
@@ -163,7 +177,7 @@ router.post('/patients/:id/merge', allow(...MERGERS), wrap(async (req, res) => {
     const [keep, drop] = pair;
     const where = { where: { PatientId: drop.id }, transaction: t };
     const moved = {};
-    for (const [name, M] of Object.entries({ QueueToken, TreatmentPlan, Payment, Visit, CallNote })) {
+    for (const [name, M] of Object.entries({ QueueToken, TreatmentPlan, Payment, Visit, CallNote, FollowUp, FollowUpLog })) {
       [moved[name]] = await M.update({ PatientId: keep.id }, where);
     }
     const fill = {};
@@ -202,8 +216,8 @@ router.post('/patients/:id/call-notes', allow(...FRONT_DESK), wrap(async (req, r
   res.status(201).json(await CallNote.findByPk(id, { include: [{ model: User, attributes: ['id', 'name', 'role'] }] }));
 }));
 
-// Patients to call today: package plans with money due whose reminder date has arrived.
-router.get('/reminders', allow(...FRONT_DESK), wrap(async (req, res) => {
+// Doctor's due list: package plans with money due whose reminder date has arrived.
+router.get('/reminders', allow(...DOCTOR), wrap(async (req, res) => {
   const date = isDate(req.query.date) ? req.query.date : todayStr();
   const plans = await TreatmentPlan.findAll({
     where: { pricing: 'package', status: { [Op.in]: ['submitted', 'completed'] }, remindOn: { [Op.lte]: date } },
@@ -340,15 +354,18 @@ function itemInput(it, i) {
     if (!Number.isInteger(n) || n < min) throw new HttpError(400, `${name}: must be a whole number`);
     return n;
   };
-  const price = num(it.price);
+  const outside = it.source === 'outside';
+  const price = outside ? 0 : num(it.price);
   if (price < 0) throw new HttpError(400, `${name}: price cannot be negative`);
   return {
     kind: it.kind, name, price, sort: i,
+    source: outside ? 'outside' : 'clinic',
+    altFor: it.altFor ? String(it.altFor).trim() || null : null,
     sessions: it.kind === 'medicine' ? 1 : int(it.sessions, 1),
     gapDays: it.gapDays ? int(it.gapDays, null, 0) : null,
     qty: it.kind === 'medicine' ? int(it.qty, 1) : 1,
     dose: it.dose || null, frequency: it.frequency || null, duration: it.duration || null, note: it.note || null,
-    MedicineId: it.kind === 'medicine' && it.medicineId ? Number(it.medicineId) : null,
+    MedicineId: it.kind === 'medicine' && it.medicineId && !outside ? Number(it.medicineId) : null,
   };
 }
 
@@ -363,9 +380,11 @@ async function saveItems(t, plan, items) {
     if (cur) {
       keep.add(cur.id);
       if (cur.done > 0 && (data.kind !== cur.kind || data.MedicineId !== cur.MedicineId)) throw new HttpError(409, `${cur.name} is already in progress; its type can't change`);
-      await cur.update({ ...data, status: cur.done >= (data.kind === 'medicine' ? data.qty : data.sessions) ? 'done' : cur.AssigneeId ? 'assigned' : 'pending' }, { transaction: t });
+      if (cur.done > 0 && data.source === 'outside') throw new HttpError(409, `${cur.name} was already given from the clinic`);
+      const status = data.source === 'outside' ? 'outside' : cur.done >= (data.kind === 'medicine' ? data.qty : data.sessions) ? 'done' : cur.AssigneeId ? 'assigned' : 'pending';
+      await cur.update({ ...data, status }, { transaction: t });
     } else {
-      await PlanItem.create({ ...data, TreatmentPlanId: plan.id }, { transaction: t });
+      await PlanItem.create({ ...data, status: data.source === 'outside' ? 'outside' : 'pending', TreatmentPlanId: plan.id }, { transaction: t });
     }
   }
   for (const e of existing) {
@@ -387,9 +406,8 @@ function dateOrNull(v, label) {
   return v;
 }
 
-// The "Treatment plan" section of the prescription pad. Pricing rules:
-//   surgical (hair transplant) → always a package with one amount.
-//   non-surgical → package, or non-package (pay in full per visit; no due, no reminder).
+// Plan fields. Pricing follows the type: surgical → package (doctor's final price, discount, due);
+// non-surgical → non-package (reception enters item prices; paid in full; never a due).
 function planInput(body, current = {}) {
   const out = {};
   if (body.type !== undefined) {
@@ -398,23 +416,18 @@ function planInput(body, current = {}) {
   }
   if (body.details !== undefined) out.details = body.details && typeof body.details === 'object' ? body.details : {};
   if (body.notes !== undefined) out.notes = body.notes;
-  if (body.pricing !== undefined) {
-    if (!['package', 'non_package'].includes(body.pricing)) throw new HttpError(400, 'Choose package or non-package');
-    out.pricing = body.pricing;
-  }
   if (body.packageAmount !== undefined) out.packageAmount = money0(body.packageAmount, 'Package amount');
   if (body.discount !== undefined) out.discount = money0(body.discount, 'Discount') || 0;
   if (body.dueDate !== undefined) out.dueDate = dateOrNull(body.dueDate, 'Due date');
   if (body.remindOn !== undefined) out.remindOn = dateOrNull(body.remindOn, 'Reminder date');
 
+  if (body.followUpOn !== undefined) out.followUpOn = dateOrNull(body.followUpOn, 'Follow-up date');
+  // Surgical = package (final price − discount, may carry a due). Non-surgical = pay in full.
+  // Plans saved before this rule keep their pricing.
   const type = out.type || current.type;
-  if (type === 'surgical') {
-    if (out.pricing === 'non_package') throw new HttpError(400, 'Hair transplant is always a package');
-    out.pricing = 'package';
-  }
-  const pricing = out.pricing || current.pricing || 'non_package';
+  if (!current.pricing) out.pricing = type === 'surgical' ? 'package' : 'non_package';
+  const pricing = out.pricing || current.pricing;
   if (pricing === 'package') {
-    out.discount = 0;   // the package amount is already the final price
     if (out.dueDate !== undefined && body.remindOn === undefined) out.remindOn = out.dueDate;
   } else {
     // Non-package patients clear everything per visit: no due, no write-off, no reminders.
@@ -423,9 +436,25 @@ function planInput(body, current = {}) {
   return out;
 }
 
-router.post('/plans', allow(...DOCTOR), wrap(async (req, res) => {
+// The plan's follow-up date is mirrored as one open FollowUp row (what reception's list works from).
+async function syncFollowUp(t, req, plan) {
+  if (!plan.followUpOn) {
+    await FollowUp.update({ status: 'closed', outcome: 'other' }, { where: { TreatmentPlanId: plan.id, status: 'open' }, transaction: t });
+    return;
+  }
+  const open = await FollowUp.findOne({ where: { TreatmentPlanId: plan.id, status: { [Op.in]: ['open', 'confirmed'] } }, transaction: t });
+  if (open) {
+    if (open.dueOn !== plan.followUpOn) await open.update({ dueOn: plan.followUpOn, status: 'open', appointmentOn: null }, { transaction: t });
+  } else {
+    await FollowUp.create({ dueOn: plan.followUpOn, reason: plan.type === 'surgical' ? 'Surgical follow-up' : 'Treatment follow-up', PatientId: plan.PatientId, TreatmentPlanId: plan.id, CreatedById: req.user.id }, { transaction: t });
+  }
+}
+
+router.post('/plans', allow(...FRONT_DESK), wrap(async (req, res) => {
   const data = planInput(req.body);
   if (!data.type) throw new HttpError(400, 'Choose surgical or non-surgical');
+  assertCanEdit(req, data);
+  if (data.followUpOn && data.followUpOn < todayStr()) throw new HttpError(400, 'Follow-up date must be today or later');
   const id = await as(req, async (t) => {
     let token = null;
     if (req.body.queueTokenId) {
@@ -433,61 +462,74 @@ router.post('/plans', allow(...DOCTOR), wrap(async (req, res) => {
       if (!token) throw new HttpError(400, 'Token not found');
       const already = await TreatmentPlan.findOne({ where: { QueueTokenId: token.id }, transaction: t });
       if (already) throw new HttpError(409, 'This visit already has a plan');
-      if (token.status === 'waiting') await token.update({ status: 'with_doctor', calledAt: new Date() }, { transaction: t });
+      if (token.status === 'waiting' && isDoctor(req)) await token.update({ status: 'with_doctor', calledAt: new Date() }, { transaction: t });
     }
     const patientId = token ? token.PatientId : req.body.patientId;
     if (!(await Patient.findByPk(patientId, { transaction: t }))) throw new HttpError(400, 'Choose a patient');
-    const plan = await TreatmentPlan.create({ ...data, PatientId: patientId, QueueTokenId: token?.id, DoctorId: req.user.id }, { transaction: t });
+    const doctorId = isDoctor(req) ? req.user.id : (await User.findOne({ where: { role: 'doctor', active: true }, order: [['id', 'ASC']], transaction: t }))?.id;
+    const plan = await TreatmentPlan.create({ ...data, PatientId: patientId, QueueTokenId: token?.id, DoctorId: doctorId }, { transaction: t });
     await saveItems(t, plan, req.body.items || []);
+    await syncFollowUp(t, req, plan);
     return plan.id;
   });
   await sendPlan(req, res, id, 201);
 }));
 
-router.put('/plans/:id', allow(...DOCTOR), wrap(async (req, res) => {
+router.put('/plans/:id', allow(...FRONT_DESK), wrap(async (req, res) => {
   await as(req, async (t) => {
     const plan = await TreatmentPlan.findByPk(req.params.id, { transaction: t, lock: t.LOCK.UPDATE });
     if (!plan) throw new HttpError(404, 'Plan not found');
-    if (['completed', 'cancelled'].includes(plan.status)) throw new HttpError(409, `Plan is ${plan.status}`);
+    assertCanEdit(req, plan);
+    if (plan.status === 'cancelled' || (plan.status === 'completed' && !isDoctor(req))) throw new HttpError(409, `Plan is ${plan.status}`);
     const data = planInput(req.body, plan);
-    if (plan.status !== 'draft' && (data.pricing && data.pricing !== plan.pricing)) {
-      if (await Payment.count({ where: { TreatmentPlanId: plan.id }, transaction: t })) throw new HttpError(409, 'Payments are recorded; package/non-package can no longer change');
+    if (data.type && data.type !== plan.type) {
+      if (plan.status !== 'draft') throw new HttpError(409, 'Plan type can’t change after it is submitted');
+      data.pricing = data.type === 'surgical' ? 'package' : 'non_package';
+      assertCanEdit(req, { type: data.type, pricing: data.pricing });
     }
+    if (data.followUpOn && data.followUpOn !== plan.followUpOn && data.followUpOn < todayStr()) throw new HttpError(400, 'Follow-up date must be today or later');
     await plan.update(data, { transaction: t });
     await saveItems(t, plan, req.body.items);
+    await syncFollowUp(t, req, plan);
   });
   await sendPlan(req, res, req.params.id);
 }));
 
-router.post('/plans/:id/submit', allow(...DOCTOR), wrap(async (req, res) => {
+router.post('/plans/:id/submit', allow(...FRONT_DESK), wrap(async (req, res) => {
   await as(req, async (t) => {
     const plan = await TreatmentPlan.findByPk(req.params.id, { include: [{ model: PlanItem, as: 'items' }], transaction: t });
     if (!plan) throw new HttpError(404, 'Plan not found');
+    assertCanEdit(req, plan);
     if (plan.status !== 'draft') throw new HttpError(409, 'Plan already submitted');
     if (!plan.items.length) throw new HttpError(400, 'Add at least one treatment item');
     if (plan.pricing === 'package' && !(Number(plan.packageAmount) > 0)) throw new HttpError(400, 'Enter the package amount');
-    await plan.update({ status: 'submitted', submittedAt: new Date() }, { transaction: t });
+    const open = plan.items.filter((i) => !['done', 'outside'].includes(i.status)).length;
+    await plan.update({ status: open ? 'submitted' : 'completed', submittedAt: new Date() }, { transaction: t });
     if (plan.QueueTokenId) await QueueToken.update({ status: 'done', doneAt: new Date() }, { where: { id: plan.QueueTokenId }, transaction: t });
   });
   await sendPlan(req, res, req.params.id);
 }));
 
-router.post('/plans/:id/cancel', allow(...DOCTOR), wrap(async (req, res) => {
+router.post('/plans/:id/cancel', allow(...FRONT_DESK), wrap(async (req, res) => {
   await as(req, async (t) => {
     const plan = await TreatmentPlan.findByPk(req.params.id, { include: [{ model: PlanItem, as: 'items' }, { model: Payment, as: 'payments' }], transaction: t });
     if (!plan) throw new HttpError(404, 'Plan not found');
+    assertCanEdit(req, plan);
     if (plan.items.some((i) => i.done > 0)) throw new HttpError(409, 'Treatment has started; it cannot be cancelled');
     if (plan.payments.length) throw new HttpError(409, 'Payments are recorded on this plan; it cannot be cancelled');
     await plan.update({ status: 'cancelled' }, { transaction: t });
+    await FollowUp.update({ status: 'closed' }, { where: { TreatmentPlanId: plan.id, status: { [Op.ne]: 'closed' } }, transaction: t });
   });
   await sendPlan(req, res, req.params.id);
 }));
 
-// Package amount, write-off (waived), due reminder date and item prices: the doctor's decision only.
-router.patch('/plans/:id/billing', allow(...DOCTOR), wrap(async (req, res) => {
+// Surgical: final price, discount, write-off, due date: the doctor only. Non-surgical: reception may
+// change item prices and the discount (they enter the plan).
+router.patch('/plans/:id/billing', allow(...FRONT_DESK), wrap(async (req, res) => {
   await as(req, async (t) => {
     const plan = await TreatmentPlan.findByPk(req.params.id, { include: [{ model: PlanItem, as: 'items' }], transaction: t, lock: { level: t.LOCK.UPDATE, of: TreatmentPlan } });
     if (!plan) throw new HttpError(404, 'Plan not found');
+    assertCanEdit(req, plan);
     const before = { packageAmount: plan.packageAmount, waived: plan.waived, discount: plan.discount, dueDate: plan.dueDate, remindOn: plan.remindOn };
     const upd = planInput({
       packageAmount: req.body.packageAmount, discount: req.body.discount, dueDate: req.body.dueDate, remindOn: req.body.remindOn,
@@ -532,7 +574,7 @@ router.get('/tasks', wrap(async (req, res) => {
   if (req.query.kind && KINDS.includes(req.query.kind)) where.kind = req.user.role === 'receptionist' ? 'medicine' : req.query.kind;
   if (req.query.status === 'done') where.status = 'done';
   else if (req.query.status === 'unassigned') where.status = 'pending';
-  else where.status = { [Op.ne]: 'done' };
+  else where.status = { [Op.notIn]: ['done', 'outside'] };
   if (req.query.patientId) where['$TreatmentPlan.PatientId$'] = Number(req.query.patientId);
   const rows = await PlanItem.findAll({ where, include: taskInclude, order: [[TreatmentPlan, 'submittedAt', 'ASC'], ['sort', 'ASC']], limit: 300 });
   res.json(rows.map(taskJson));
@@ -542,7 +584,7 @@ router.post('/tasks/:id/assign', allow(...ASSIGNERS), wrap(async (req, res) => {
   const item = await PlanItem.findByPk(req.params.id, { include: [TreatmentPlan] });
   if (!item) throw new HttpError(404, 'Task not found');
   if (item.TreatmentPlan.status !== 'submitted') throw new HttpError(409, 'Plan is not active');
-  if (item.status === 'done') throw new HttpError(409, 'Task is already done');
+  if (item.status === 'done' || item.status === 'outside') throw new HttpError(409, 'Nothing to do for this item');
   const user = await User.findByPk(req.body.userId);
   if (!user || !user.active) throw new HttpError(400, 'Choose an active staff member');
   await item.update({ AssigneeId: user.id, status: 'assigned' });
@@ -557,6 +599,7 @@ router.post('/tasks/:id/complete', wrap(async (req, res) => {
     if (!item) throw new HttpError(404, 'Task not found');
     if (item.TreatmentPlan.status !== 'submitted') throw new HttpError(409, 'Plan is not active');
     if (item.status === 'done') throw new HttpError(409, 'Task is already done');
+    if (item.status === 'outside') throw new HttpError(409, 'The patient is buying this outside');
     const receptionDispense = req.user.role === 'receptionist' && item.kind === 'medicine';
     if (req.user.role === 'receptionist' && !receptionDispense) throw new HttpError(403, 'Reception can only dispense medicines');
     if (item.AssigneeId !== req.user.id && !isRole(req, ASSIGNERS) && !receptionDispense) throw new HttpError(403, 'This task is assigned to someone else');
@@ -579,7 +622,7 @@ router.post('/tasks/:id/complete', wrap(async (req, res) => {
     if (!item.AssigneeId) item.AssigneeId = req.user.id;
     item.status = item.done >= target ? 'done' : 'assigned';
     await item.save({ transaction: t });
-    const open = await PlanItem.count({ where: { TreatmentPlanId: item.TreatmentPlanId, status: { [Op.ne]: 'done' } }, transaction: t });
+    const open = await PlanItem.count({ where: { TreatmentPlanId: item.TreatmentPlanId, status: { [Op.notIn]: ['done', 'outside'] } }, transaction: t });
     if (!open) await TreatmentPlan.update({ status: 'completed' }, { where: { id: item.TreatmentPlanId }, transaction: t });
     return item.id;
   });
@@ -599,6 +642,7 @@ router.post('/plans/:id/payments', allow(...FRONT_DESK), wrap(async (req, res) =
       include: [{ model: PlanItem, as: 'items' }, { model: Payment, as: 'payments' }], transaction: t, lock: { level: t.LOCK.UPDATE, of: TreatmentPlan },
     });
     if (!plan) throw new HttpError(404, 'Plan not found');
+    if (plan.type === 'surgical' && !isDoctor(req)) throw new HttpError(403, 'Surgical payments are recorded by the doctor');
     if (plan.status === 'draft' || plan.status === 'cancelled') throw new HttpError(409, 'Plan is not submitted');
     const tot = money.totals(plan);
     const limit = plan.pricing === 'package' ? tot.due : tot.balance;
@@ -612,10 +656,151 @@ router.get('/payments', allow(...FRONT_DESK), wrap(async (req, res) => {
   const where = {};
   const from = req.query.from || todayStr();
   where.createdAt = { [Op.gte]: dayRange(from).start, [Op.lt]: dayRange(req.query.to || from).end };
+  if (!isDoctor(req)) where['$TreatmentPlan.type$'] = { [Op.ne]: 'surgical' };
   res.json(await Payment.findAll({
     where, include: [{ model: Patient, attributes: ['id', 'uid', 'code', 'name'] }, { model: User, attributes: ['id', 'name'] }, { model: TreatmentPlan, attributes: ['id', 'type', 'pricing'] }],
     order: [['createdAt', 'DESC']], limit: 500,
   }));
+}));
+
+// ───────────────────────── Follow-ups (call / WhatsApp) ─────────────────────────
+// Reception's list shows follow-ups from a week before they are due. Each call, WhatsApp message or
+// status change is logged; the doctor sees the whole activity feed. Surgical follow-ups carry the
+// patient and the date only, never money.
+const followUpInclude = [
+  { model: Patient, attributes: ['id', 'uid', 'code', 'name', 'age', 'gender', 'phone'] },
+  { model: TreatmentPlan, attributes: ['id', 'type', 'status'] },
+  { model: FollowUpLog, as: 'logs', include: [{ model: User, attributes: ['id', 'name', 'role'] }] },
+];
+const OUTCOME_LABEL = {
+  confirmed: 'Appointment confirmed', not_picked: 'Call not picked', not_connecting: 'Call not connecting',
+  switched_off: 'Phone switched off', call_later: 'Asked to call later', wrong_number: 'Wrong number',
+  not_interested: 'Not interested', visited: 'Visited clinic', whatsapp_sent: 'WhatsApp message sent', other: 'Other',
+};
+const CLOSES = ['visited', 'not_interested', 'wrong_number'];
+const longDate = (d) => new Date(d + 'T00:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+function followUpMessage(fu) {
+  const p = fu.Patient || {};
+  const when = fu.appointmentOn || fu.dueOn;
+  const id = p.uid || p.code;
+  return fu.appointmentOn
+    ? `Hello ${p.name}, this is NexGen Hair Clinic. Your follow-up appointment is confirmed for ${longDate(when)}. Patient ID: ${id}. Please reply here if you need to change it. Thank you!`
+    : `Hello ${p.name}, this is NexGen Hair Clinic. Your follow-up visit is due on ${longDate(when)}. Please reply with a convenient day and time to visit. Patient ID: ${id}. Thank you!`;
+}
+function followUpJson(fu) {
+  const j = fu.toJSON();
+  const phone = String(j.Patient?.phone || '').replace(/\D/g, '');
+  const message = followUpMessage(fu);
+  const today = todayStr();
+  return {
+    ...j,
+    planType: j.TreatmentPlan?.type || null,
+    outcomeLabel: j.outcome ? OUTCOME_LABEL[j.outcome] : null,
+    overdue: j.status === 'open' && j.dueOn < today,
+    message,
+    whatsappUrl: phone ? `https://wa.me/${phone.length === 10 ? '91' + phone : phone}?text=${encodeURIComponent(message)}` : null,
+    logs: (j.logs || []).map((l) => ({ ...l, outcomeLabel: OUTCOME_LABEL[l.outcome] })),
+  };
+}
+
+router.get('/followup-outcomes', wrap(async (req, res) => res.json(FOLLOWUP_OUTCOMES.map((k) => ({ key: k, label: OUTCOME_LABEL[k], closes: CLOSES.includes(k), needsDate: k === 'confirmed' })))));
+
+// view=upcoming (default): open or confirmed, due within the next 7 days or overdue.
+// view=closed / all, and from / to (dueOn) for history.
+router.get('/followups', allow(...FRONT_DESK), wrap(async (req, res) => {
+  const today = todayStr();
+  const where = {};
+  const view = req.query.view || 'upcoming';
+  if (view === 'upcoming') {
+    const until = addDays(today, 7);
+    where.status = { [Op.in]: ['open', 'confirmed'] };
+    where[Op.or] = [{ dueOn: { [Op.lte]: until } }, { appointmentOn: { [Op.lte]: until } }];
+  } else if (view === 'closed') where.status = 'closed';
+  if (isDate(req.query.from)) where.dueOn = { ...(where.dueOn || {}), [Op.gte]: req.query.from };
+  if (isDate(req.query.to)) where.dueOn = { ...(where.dueOn || {}), [Op.lte]: req.query.to };
+  if (req.query.patientId) where.PatientId = Number(req.query.patientId);
+  const rows = await FollowUp.findAll({
+    where, include: followUpInclude,
+    order: [['dueOn', 'ASC'], [{ model: FollowUpLog, as: 'logs' }, 'createdAt', 'DESC']], limit: 500,
+  });
+  res.json(rows.map(followUpJson));
+}));
+
+// A follow-up not tied to a plan date (or a second one). Surgical plan follow-ups: the doctor's call.
+router.post('/followups', allow(...FRONT_DESK), wrap(async (req, res) => {
+  const { patientId, planId, dueOn } = req.body;
+  if (!isDate(dueOn) || dueOn < todayStr()) throw new HttpError(400, 'Choose a follow-up date (today or later)');
+  const p = await Patient.findByPk(patientId);
+  if (!p) throw new HttpError(400, 'Choose a patient');
+  let plan = null;
+  if (planId) {
+    plan = await TreatmentPlan.findOne({ where: { id: planId, PatientId: p.id } });
+    if (!plan) throw new HttpError(400, 'Plan not found for this patient');
+    if (plan.type === 'surgical' && !isDoctor(req)) throw new HttpError(403, 'Surgical follow-ups are set by the doctor');
+  }
+  const fu = await FollowUp.create({ dueOn, reason: String(req.body.reason || '').trim() || 'Follow-up', PatientId: p.id, TreatmentPlanId: plan?.id, CreatedById: req.user.id });
+  res.status(201).json(followUpJson(await FollowUp.findByPk(fu.id, { include: followUpInclude })));
+}));
+
+// Record what happened: a call outcome, a WhatsApp message, or a visit.
+router.post('/followups/:id/log', allow(...FRONT_DESK), wrap(async (req, res) => {
+  const { outcome, appointmentOn } = req.body;
+  if (!FOLLOWUP_OUTCOMES.includes(outcome)) throw new HttpError(400, 'Choose what happened');
+  if (outcome === 'confirmed' && (!isDate(appointmentOn) || appointmentOn < todayStr())) throw new HttpError(400, 'Choose the appointment date (today or later)');
+  const channel = outcome === 'whatsapp_sent' ? 'whatsapp' : outcome === 'visited' ? 'visit' : 'call';
+  await sequelizeTx(async (t) => {
+    const fu = await FollowUp.findByPk(req.params.id, { transaction: t, lock: t.LOCK.UPDATE });
+    if (!fu) throw new HttpError(404, 'Follow-up not found');
+    if (fu.status === 'closed' && outcome !== 'visited') throw new HttpError(409, 'This follow-up is closed');
+    const upd = { outcome, lastContactAt: new Date() };
+    if (outcome === 'confirmed') Object.assign(upd, { status: 'confirmed', appointmentOn });
+    if (CLOSES.includes(outcome)) upd.status = 'closed';
+    if (outcome !== 'whatsapp_sent') await fu.update(upd, { transaction: t });
+    else await fu.update({ lastContactAt: upd.lastContactAt, outcome: fu.outcome || outcome }, { transaction: t });
+    await FollowUpLog.create({
+      outcome, channel, note: String(req.body.note || '').trim() || null, appointmentOn: outcome === 'confirmed' ? appointmentOn : null,
+      FollowUpId: fu.id, PatientId: fu.PatientId, UserId: req.user.id,
+    }, { transaction: t });
+  });
+  res.status(201).json(followUpJson(await FollowUp.findByPk(req.params.id, { include: followUpInclude, order: [[{ model: FollowUpLog, as: 'logs' }, 'createdAt', 'DESC']] })));
+}));
+
+// Move the follow-up date (e.g. patient asked to come later).
+router.patch('/followups/:id', allow(...FRONT_DESK), wrap(async (req, res) => {
+  const fu = await FollowUp.findByPk(req.params.id, { include: [TreatmentPlan] });
+  if (!fu) throw new HttpError(404, 'Follow-up not found');
+  const { dueOn } = req.body;
+  if (!isDate(dueOn) || dueOn < todayStr()) throw new HttpError(400, 'Choose a date (today or later)');
+  await fu.update({ dueOn, status: 'open', appointmentOn: null });
+  await FollowUpLog.create({ outcome: 'other', channel: 'call', note: `Follow-up moved to ${dueOn}${req.body.note ? ': ' + req.body.note : ''}`, FollowUpId: fu.id, PatientId: fu.PatientId, UserId: req.user.id });
+  res.json(followUpJson(await FollowUp.findByPk(fu.id, { include: followUpInclude })));
+}));
+
+// The doctor's view of reception's follow-up work.
+router.get('/followups/activity', allow(...DOCTOR), wrap(async (req, res) => {
+  const from = isDate(req.query.from) ? req.query.from : addDays(todayStr(), -6);
+  const to = isDate(req.query.to) ? req.query.to : todayStr();
+  const logs = await FollowUpLog.findAll({
+    where: { createdAt: { [Op.gte]: dayRange(from).start, [Op.lt]: dayRange(to).end } },
+    include: [
+      { model: User, attributes: ['id', 'name', 'role'] },
+      { model: Patient, attributes: ['id', 'uid', 'code', 'name', 'phone'] },
+      { model: FollowUp, attributes: ['id', 'dueOn', 'status', 'appointmentOn', 'reason'], include: [{ model: TreatmentPlan, attributes: ['id', 'type'] }] },
+    ],
+    order: [['createdAt', 'DESC']], limit: 500,
+  });
+  const byOutcome = {};
+  for (const l of logs) byOutcome[l.outcome] = (byOutcome[l.outcome] || 0) + 1;
+  const today = todayStr();
+  const [pending, overdue] = await Promise.all([
+    FollowUp.count({ where: { status: { [Op.in]: ['open', 'confirmed'] }, dueOn: { [Op.lte]: addDays(today, 7) } } }),
+    FollowUp.count({ where: { status: 'open', dueOn: { [Op.lt]: today } } }),
+  ]);
+  res.json({
+    from, to, pending, overdue,
+    summary: Object.entries(byOutcome).map(([k, n]) => ({ outcome: k, label: OUTCOME_LABEL[k], count: n })).sort((a, b) => b.count - a.count),
+    logs: logs.map((l) => ({ ...l.toJSON(), outcomeLabel: OUTCOME_LABEL[l.outcome] })),
+  });
 }));
 
 module.exports = { router, totals: money.totals, planInclude, similarName };

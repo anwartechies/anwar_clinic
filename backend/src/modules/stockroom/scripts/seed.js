@@ -2,7 +2,7 @@
 const bcrypt = require('bcryptjs');
 const {
   sequelize, User, Category, Medicine, Batch, Patient, Visit, PickItem, StockEntry,
-  QueueToken, TreatmentPlan, PlanItem, PlanItemLog, Payment,
+  QueueToken, TreatmentPlan, PlanItem, PlanItemLog, Payment, FollowUp,
 } = require('../models');
 const { migrate } = require('../services/migrate');
 const { todayStr, addDays } = require('../services/dates');
@@ -70,14 +70,14 @@ const env = require('../config/env');
   await pick(pooja, pts[2], 'Pantoprazole 40 mg', 2);
   await pick(amit, pts[1], 'Ceftriaxone 1g inj', 2);
 
-  // Today's OPD: one plan already submitted and part-paid, three patients waiting (one VIP).
+  // Today's OPD: one non-surgical plan already submitted and part-paid (follow-up in 5 days), three patients waiting (one VIP).
   const tok = (n, p, extra = {}) => QueueToken.create({ date: t, tokenNo: n, PatientId: p.id, CreatedById: mgr.id, ...extra });
   const t1 = await tok(1, pts[1], { status: 'done', calledAt: new Date(), doneAt: new Date() });
   await tok(2, pts[0]);
   await tok(3, pts[2]);
   await tok(4, pts[3], { priority: 'vip', note: 'Sent by MLA office' });
   const plan = await TreatmentPlan.create({
-    type: 'non_surgical', pricing: 'package', packageAmount: 19000, dueDate: todayStr(), remindOn: todayStr(),
+    type: 'non_surgical', pricing: 'non_package', followUpOn: addDays(todayStr(), 5),
     status: 'submitted', submittedAt: new Date(), PatientId: pts[1].id, QueueTokenId: t1.id, DoctorId: doc.id,
     details: { grade: 'Norwood III vertex', diagnosis: 'Androgenetic alopecia', followUps: ['1 month', '3 months'] },
   });
@@ -86,6 +86,7 @@ const env = require('../config/env');
   await PlanItem.create({ TreatmentPlanId: plan.id, kind: 'medicine', name: 'Minoxidil 5% solution', MedicineId: byName['Minoxidil 5% solution'].id, qty: 1, dose: '1 ml on scalp', frequency: 'Twice daily', duration: '6 months', price: 650, sort: 1 });
   await PlanItem.create({ TreatmentPlanId: plan.id, kind: 'medicine', name: 'Finasteride 1 mg', MedicineId: byName['Finasteride 1 mg'].id, qty: 3, dose: '1 tablet', frequency: 'Once daily', duration: '3 months', price: 360, sort: 2 });
   await Payment.create({ TreatmentPlanId: plan.id, PatientId: pts[1].id, UserId: mgr.id, amount: 5000, mode: 'upi' });
+  await FollowUp.create({ dueOn: addDays(todayStr(), 5), reason: 'Treatment follow-up', PatientId: pts[1].id, TreatmentPlanId: plan.id, CreatedById: doc.id });
 
   // Last: gives the demo patients their permanent IDs and installs the database guards.
   await migrate();
